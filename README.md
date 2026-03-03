@@ -1,50 +1,201 @@
-# Welcome to your Expo app 👋
+## Тестовое задание: Анализ пользовательских сессий
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Приложение на React Native (Expo Router) для работы с нестабильным API и неконсистентными данными сессий.
 
-## Get started
+### Запуск
 
-1. Install dependencies
+- **Установка зависимостей**:
 
-   ```bash
-   npm install
-   ```
+  ```bash
+  npm install
+  ```
 
-2. Start the app
+- **Старт приложения**:
 
-   ```bash
-   npx expo start
-   ```
+  ```bash
+  npx expo start
+  ```
 
-In the output, you'll find options to open the app in a
+  Далее открыть приложение в симуляторе или Expo Go.
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+### Структура экранов
 
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
+- **`(tabs)/index.tsx` — список сессий**
+  - Пагинация по API `/session/list?page=<number>&limit=<number>`, лимит 50.
+  - Хранит уже загруженные элементы и накладывает:
+    - фильтры только по локальным данным:
+      - `jsErrors > 0`
+      - `failedRequests > 0`
+      - `pendingRequests > 0`
+      - `rageClicks > 0`
+      - `deadClicks > 0`
+      - `flags.corrupted = true`
+      - `entryUrl / lastRoute` — подстрока или regex (если regex невалидный, падаем обратно на подстрочный поиск);
+    - сортировку:
+      - по времени начала (asc/desc);
+      - по severity (asc/desc).
+  - Карточка сессии (`components/SessionCard.tsx`) показывает:
+    - `id`, время старта и длительность;
+    - `entryUrl / lastRoute`;
+    - ключевые счётчики (events, jsErrors, failed/pending, rageClicks);
+    - индикатор `CORRUPTED` при `flags.corrupted = true`;
+    - рассчитанный `severity`.
 
-## Get a fresh project
+- **`session/[id].tsx` — экран сессии / таймлайн**
+  - Загружает детали по `GET /session/<id>`.
+  - Строит таймлайн с дорожками по категориям:
+    - `Navigation` (`nav.*`);
+    - `UI` (`ui.*`);
+    - `Network` (`net.*`);
+    - `Errors` (`error.*`, `console.*`);
+    - `Performance` (`perf.*`);
+    - `Unknown` — все остальные типы.
+  - События сортируются по `ts`, при совпадающих `ts` — стабильный порядок по исходному индексу.
+  - Фильтры дорожек позволяют включать/выключать категории.
+  - Навигация «перейти к следующему»:
+    - следующая ошибка (error/console или failed request);
+    - следующий `failed request`;
+    - следующий `pending request`;
+    - поиск ведётся по текущему отфильтрованному представлению; если элементов нет, показывается понятное `alert`‑сообщение.
+  - Детали события:
+    - ключевые поля (id, время, тип, категория, признаки failed/pending);
+    - сырой JSON события (`JSON.stringify` в горизонтально скроллируемой области), UI не ломается на вложенных или больших объектах.
 
-When you're ready, run:
+### Модель severity
 
-```bash
-npm run reset-project
-```
+Реализация: `utils/severity.ts`.
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+- Входные данные — счётчики из `stats` и флаги `flags.corrupted`.
+- Нормализация: все отсутствующие поля считаются нулями.
+- Формула:
 
-## Learn more
+  \[
+  severity = 3\cdot\log(1 + jsErrors) +
+             1.5\cdot\log(1 + consoleErrors) +
+             2.5\cdot\log(1 + failedRequests) +
+             2\cdot\log(1 + pendingRequests) +
+             1.8\cdot\sqrt{rageClicks} +
+             1.2\cdot\sqrt{deadClicks} +
+             (flags.corrupted ? 10 : 0)
+  \]
 
-To learn more about developing your project with Expo, look at the following resources:
+- **Монотонность**: все коэффициенты неотрицательные, любые увеличения счётчиков не могут уменьшить `severity`.
+- **Выбросы**:
+  - логарифмы и корни сильно сглаживают влияние отдельных больших значений;
+  - 1000 `deadClicks` заметно хуже 1, но не «убивают» другие метрики.
+- **Corrupted**:
+  - `flags.corrupted = true` добавляет фиксированный крупный буст `+10`, что почти всегда выводит такую сессию в верхнюю часть списка по severity.
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+### Работа с неконсистентным Network
 
-## Join the community
+Логика реализована в `session/[id].tsx`:
 
-Join our community of developers creating universal apps.
+- Для каждой `SessionEvent` с типом `net.*`:
+  - ищется `requestId` в `event.data`;
+  - для каждого `requestId` отслеживается:
+    - был ли `request` (`net.request*`);
+    - было ли завершение (`net.response*`, `net.error*`, `net.abort*`);
+    - был ли failed (`net.error*` или `status >= 400`).
+- **Pending**:
+  - событие запроса считается `pending`, если:
+    - есть `request` и нет ни одного завершения с тем же `requestId`;
+  - запросы без `requestId` не могут надёжно мапиться, поэтому:
+    - `net.error`/`status >= 400` помечаются как failed, но не как pending;
+    - `response` без `request` отображается как аномалия, но не попадает в pending.
+- **Failed**:
+  - любые `net.error*` или `net.response*` со `status >= 400`.
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+Это делает поведение устойчивым к отсутствующим `request`, `response` и нестыкующимся `requestId`.
+
+### Поиск похожих сессий (кластеризация)
+
+Реализация: `utils/sessionClustering.ts` + `store/sessionDetailsCache.ts` + блок «Похожие сессии» на экране `session/[id].tsx`.
+
+- **Модель представления**:
+  - каждая сессия представляется как последовательность типов событий:
+
+    \[
+    signature = [e_1.type, e_2.type, \dots, e_n.type]
+    \]
+
+- **Кэш данных**:
+  - все загруженные детали сессий сохраняются в in-memory кэш (`Map<id, SessionDetails>`), чтобы «поиск похожих» работал только по уже загруженным данным.
+
+- **Алгоритм сравнения**:
+  - используется LCS (Longest Common Subsequence):
+    - `lcsDiff(a, b)` возвращает длину LCS и выровненные последовательности `alignedA`, `alignedB`;
+    - `similarity = LCS(a, b) / max(|a|, |b|)`.
+  - `findSimilarSessions(target, others, limit)`:
+    - строит сигнатуры;
+    - считает similarity по LCS;
+    - сортирует по similarity и берёт top N.
+
+- **Side‑by‑side diff**:
+  - в блоке «Похожие сессии» отображаются:
+    - список похожих сессий с их similarity;
+    - для каждой — две колонки:
+      - `A` — последовательность типов событий целевой сессии;
+      - `B` — соответствующие типы другой сессии;
+      - отсутствие элемента отмечается как `∅`.
+  - По сути это визуализация выравнивания LCS:
+
+    ```
+    A: a-b-c-d
+    B: a-b-d
+
+    A: a a b b c d
+    B: a a b b ∅ d
+    ```
+
+### Сохранение состояния списка
+
+- Список сессий расположен в табе `Sessions` и не размонтируется при переходе на экран сессии (`session/[id].tsx`) — навигация реализована через корневой `Stack` (`app/_layout.tsx`).
+- Состояние React‑компонента списка (страница, уже загруженные элементы, фильтры, сортировка, позиция скролла `FlatList`) сохраняется в навигационном стеке.
+- При возврате назад:
+  - не происходит повторная загрузка страницы;
+  - восстанавливаются все фильтры и сортировка;
+  - `FlatList` остаётся в предыдущей позиции скролла (стандартное поведение React Navigation).
+
+### Принятые допущения
+
+- Базовый URL API задаётся в `constants/api.ts` (`API_BASE_URL = 'http://localhost:3000'`) и при необходимости должен быть изменён под реальный бэкенд.
+- Формат событий Network:
+  - предполагается наличие `event.data.requestId` и/или `event.data.status` для сетевых событий;
+  - точные названия типов (`net.request.*`, `net.response.*`, `net.error.*`, `net.abort.*`) могут отличаться — при иных соглашениях достаточно поправить префиксы в `session/[id].tsx`.
+- Данные могут содержать произвольные вложенные структуры в `event.data`; UI не накладывает ограничений, но при экстремально больших объектах возможна деградация производительности в JSON‑панели.
+
+### Устойчивость решения
+
+- **Нестабильный API**:
+  - все запросы обёрнуты в `try/catch`, ошибки отображаются в виде сообщений в UI (без падений приложения).
+  - при неуспешном ответе (`!res.ok`) бросается ошибка с кодом статуса.
+- **Неконсистентные данные**:
+  - все числовые счётчики в severity и фильтрах нормализуются к нулю при отсутствии;
+  - все опциональные поля (`stats`, `flags`, `user`, `device`, `events`) тщательно проверяются на `undefined`;
+  - аномалии в Network (нет `request`, нет `response`, нет `requestId`) обрабатываются безопасно и явно.
+- **UI‑устойчивость**:
+  - таймлайн и JSON‑панель поддерживают скроллинг по осям и не ограничивают размер `event.data`;
+  - сортировка стабильна (по `ts` + исходному индексу), одинаковые `ts` не ломают порядок.
+
+### Известные ограничения
+
+- Кэш сессий (`sessionDetailsCache`) живёт только в памяти процесса:
+  - при перезапуске приложения или сбросе JS‑бандла все данные теряются;
+  - кластеризация работает только по тем сессиям, для которых уже были загружены детали в текущей сессии приложения.
+- Алгоритм LCS — `O(n*m)` по длинам сигнатур:
+  - для очень длинных сессий (тысячи событий) возможна повышенная нагрузка на CPU;
+  - при необходимости его можно заменить на более дешёвую метрику (например, bag‑of‑events + косинусное сходство).
+- Пагинация реализована как «ручная» кнопка «Загрузить ещё»:
+  - при желании можно заменить на бесконечный скролл.
+
+### Нетривиальные части
+
+- **Формула severity** (`utils/severity.ts`):
+  - баланс между монотонностью и устойчивостью к выбросам через комбинацию `log1p` и `sqrt`;
+  - отдельный крупный буст для `flags.corrupted`, чтобы повреждённые сессии явно всплывали наверх.
+- **Анализ Network‑событий** (`session/[id].tsx`):
+  - восстановление состояний запросов по `requestId` с явной маркировкой `failed` и `pending`;
+  - корректная работа при отсутствии части событий.
+- **Кластеризация сессий** (`utils/sessionClustering.ts`):
+  - использование LCS для построения similarity и side‑by‑side diff, максимально близкого к формулировке в задании.
+
